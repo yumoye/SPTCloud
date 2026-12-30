@@ -1,0 +1,2 @@
+# The scripts also run on Linux in AWS, so the line endings are LF on every computer.
+* text=auto eol=lf

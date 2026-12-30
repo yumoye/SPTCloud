@@ -1,0 +1,35 @@
+SPTCloud runs SPTnet on the compute instance. SPTnet is third-party software, described in
+https://doi.org/10.1101/2025.02.04.636521.
+
+run_sptnet.py starts the original Python scripts of SPTnet without changing them.
+
+The sptcloud_*.m files are adapted from these files of SPTnet, revision
+9cec4296ba633ef1c066fbb3624428983d6ae47c, by Cheng Bi, Purdue University:
+SPTnet_trainingdata_generator.m, Visualize_SPTnet_Outputs.m, Visualize_SPTnet_Outputs_GUI.m.
+Changed: the windows and file dialogs are gone, the parameters come from a JSON file, paths work on
+Linux, and "poissrnd" of MATLAB replaces "noise" of DIPimage, whose license does not permit
+redistribution or commercial use. Both draw from the same Poisson distribution.
+
+SPTnet is published under this license:
+
+MIT License
+
+Copyright (c) 2025 BoilermakerSR
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

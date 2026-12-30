@@ -1,0 +1,441 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SPTCloud - asynchronous tasks with SQS, Lambda and AWS Batch, and their status (Figs. 5, 6, S5, S6)
+
+Parameters:
+  Project: { Type: String }
+  Registry: { Type: String }
+  DataBucket: { Type: String }
+  TaskTable: { Type: String }
+  TaskTableArn: { Type: String }
+  SubnetIds: { Type: List<AWS::EC2::Subnet::Id> }
+  SecurityGroupId: { Type: AWS::EC2::SecurityGroup::Id }
+  CpuInstanceTypes: { Type: CommaDelimitedList }
+  GpuInstanceTypes: { Type: CommaDelimitedList }
+  MatlabTag: { Type: String }
+  MatlabTaskMemory: { Type: Number }  # MiB
+  MatlabRuntimeLicense: { Type: String }  # "yes": accepted
+  MatlabLicense: { Type: String }
+  NotificationEmail: { Type: String }
+
+Conditions:
+  Notify: !Not [!Equals [!Ref NotificationEmail, ""]]
+
+Mappings:
+  # How many tasks of one kind run at the same time: the limits of Supplementary Fig. S5
+  Limit:
+    simulation: { Tasks: 3 }
+    training: { Tasks: 5 }
+    inference: { Tasks: 5 }
+    visualization: { Tasks: 8 }
+
+Resources:
+  # --- 1. Task orchestration: SQS -> Lambda -> Batch ------------------------------------------------
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties: { MessageRetentionPeriod: 1209600, SqsManagedSseEnabled: true }
+  TaskQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      SqsManagedSseEnabled: true
+      VisibilityTimeout: 180  # 6 times the timeout of the function, as AWS recommends
+      RedrivePolicy: { deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn, maxReceiveCount: 3 }
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: A task of SPTCloud could not be submitted to AWS Batch.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{ Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref EventTopic]
+
+  SubmitLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Project}/submit", RetentionInDays: 90 }
+  SubmitRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: &lambda
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: submit
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt SubmitLogs.Arn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt TaskQueue.Arn
+              - Effect: Allow
+                Action: [dynamodb:PutItem, dynamodb:UpdateItem]
+                Resource: !Ref TaskTableArn
+              - Effect: Allow
+                Action: [batch:SubmitJob, batch:TagResource]
+                Resource:
+                  - !Ref CpuQueue
+                  - !Ref GpuQueue
+                  - !Sub arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job-definition/${Project}-*
+                  - !Sub arn:${AWS::Partition}:batch:${AWS::Region}:${AWS::AccountId}:job/*
+  Submit:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Submits the tasks of SPTCloud to AWS Batch
+      Code: ../orchestration/submit
+      Handler: index.handler
+      Runtime: python3.13
+      Timeout: 30
+      Role: !GetAtt SubmitRole.Arn
+      LoggingConfig: { LogGroup: !Ref SubmitLogs }
+      Environment:
+        Variables:
+          TASK_TABLE: !Ref TaskTable
+          ATTEMPTS: "3"
+          BATCH_RESOURCES: !Sub |
+            {"simulation": {"queue": "${CpuQueue}", "definition": "${SimulationDefinition}"},
+             "training": {"queue": "${GpuQueue}", "definition": "${TrainingDefinition}"},
+             "inference": {"queue": "${CpuQueue}", "definition": "${InferenceDefinition}"},
+             "visualization": {"queue": "${CpuQueue}", "definition": "${VisualizationDefinition}"}}
+  SubmitTrigger:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt TaskQueue.Arn
+      FunctionName: !Ref Submit
+      BatchSize: 1
+
+  # --- 2. Containerized environments: one job definition for each computational module -------------
+  JobLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Project}/batch", RetentionInDays: 90 }
+  JobRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ecs-tasks.amazonaws.com }
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: storage
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${DataBucket}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${DataBucket}/workspace/*
+                  - !Sub arn:${AWS::Partition}:s3:::${DataBucket}/tasks/*
+
+  SimulationSlots:
+    Type: AWS::Batch::ConsumableResource
+    Properties:
+      ConsumableResourceName: !Sub ${Project}-simulation
+      ResourceType: REPLENISHABLE
+      TotalQuantity: !FindInMap [Limit, simulation, Tasks]
+  TrainingSlots:
+    Type: AWS::Batch::ConsumableResource
+    Properties:
+      ConsumableResourceName: !Sub ${Project}-training
+      ResourceType: REPLENISHABLE
+      TotalQuantity: !FindInMap [Limit, training, Tasks]
+  InferenceSlots:
+    Type: AWS::Batch::ConsumableResource
+    Properties:
+      ConsumableResourceName: !Sub ${Project}-inference
+      ResourceType: REPLENISHABLE
+      TotalQuantity: !FindInMap [Limit, inference, Tasks]
+  VisualizationSlots:
+    Type: AWS::Batch::ConsumableResource
+    Properties:
+      ConsumableResourceName: !Sub ${Project}-visualization
+      ResourceType: REPLENISHABLE
+      TotalQuantity: !FindInMap [Limit, visualization, Tasks]
+
+  SimulationDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub ${Project}-simulation
+      Type: container
+      PlatformCapabilities: [EC2]
+      # Only a lost machine is a reason to try again. Errors of the program would come back.
+      RetryStrategy: &retry
+        Attempts: 2
+        EvaluateOnExit:
+          - { OnStatusReason: "Host EC2*", Action: RETRY }
+          - { OnReason: "*", Action: EXIT }
+      ConsumableResourceProperties:
+        ConsumableResourceList: [{ ConsumableResource: !Ref SimulationSlots, Quantity: 1 }]
+      ContainerProperties:
+        Image: !Sub ${Registry}/matlab:${MatlabTag}
+        JobRoleArn: !GetAtt JobRole.Arn
+        # With 1850 MiB, a c7i.large holds two such tasks. Larger instance types hold several.
+        ResourceRequirements: [{ Type: VCPU, Value: "1" }, { Type: MEMORY, Value: !Ref MatlabTaskMemory }]
+        LogConfiguration:
+          LogDriver: awslogs
+          Options: { awslogs-group: !Ref JobLogs, awslogs-stream-prefix: simulation }
+        Environment:
+          - { Name: TASK_TYPE, Value: simulation }
+          - { Name: S3_BUCKET, Value: !Ref DataBucket }
+          - { Name: SPTNET_ROOT, Value: /opt/sptcloud/workspace }
+          - { Name: MLM_LICENSE_FILE, Value: !Ref MatlabLicense }
+          - { Name: AGREE_TO_MATLAB_RUNTIME_LICENSE, Value: !Ref MatlabRuntimeLicense }
+
+  TrainingDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub ${Project}-training
+      Type: container
+      PlatformCapabilities: [EC2]
+      RetryStrategy: *retry
+      ConsumableResourceProperties:
+        ConsumableResourceList: [{ ConsumableResource: !Ref TrainingSlots, Quantity: 1 }]
+      ContainerProperties:
+        Image: !Sub ${Registry}/sptnet:train
+        JobRoleArn: !GetAtt JobRole.Arn
+        # The only GPU of a g5.2xlarge, so each training has an instance of its own.
+        ResourceRequirements:
+          - { Type: VCPU, Value: "8" }
+          - { Type: MEMORY, Value: "28000" }
+          - { Type: GPU, Value: "1" }
+        LinuxParameters: { SharedMemorySize: 8192 }  # for the data loader of PyTorch
+        LogConfiguration:
+          LogDriver: awslogs
+          Options: { awslogs-group: !Ref JobLogs, awslogs-stream-prefix: training }
+        Environment:
+          - { Name: TASK_TYPE, Value: training }
+          - { Name: S3_BUCKET, Value: !Ref DataBucket }
+          - { Name: SPTNET_ROOT, Value: /opt/sptcloud/workspace }
+
+  InferenceDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub ${Project}-inference
+      Type: container
+      PlatformCapabilities: [EC2]
+      RetryStrategy: *retry
+      ConsumableResourceProperties:
+        ConsumableResourceList: [{ ConsumableResource: !Ref InferenceSlots, Quantity: 1 }]
+      ContainerProperties:
+        Image: !Sub ${Registry}/sptnet:inference
+        JobRoleArn: !GetAtt JobRole.Arn
+        # On the CPU. It needs about 1 GiB, so a c7i.large holds two such tasks.
+        ResourceRequirements: [{ Type: VCPU, Value: "1" }, { Type: MEMORY, Value: "1650" }]
+        LogConfiguration:
+          LogDriver: awslogs
+          Options: { awslogs-group: !Ref JobLogs, awslogs-stream-prefix: inference }
+        Environment:
+          - { Name: TASK_TYPE, Value: inference }
+          - { Name: S3_BUCKET, Value: !Ref DataBucket }
+          - { Name: SPTNET_ROOT, Value: /opt/sptcloud/workspace }
+
+  VisualizationDefinition:
+    Type: AWS::Batch::JobDefinition
+    Properties:
+      JobDefinitionName: !Sub ${Project}-visualization
+      Type: container
+      PlatformCapabilities: [EC2]
+      RetryStrategy: *retry
+      ConsumableResourceProperties:
+        ConsumableResourceList: [{ ConsumableResource: !Ref VisualizationSlots, Quantity: 1 }]
+      ContainerProperties:
+        Image: !Sub ${Registry}/matlab:${MatlabTag}
+        JobRoleArn: !GetAtt JobRole.Arn
+        ResourceRequirements: [{ Type: VCPU, Value: "1" }, { Type: MEMORY, Value: !Ref MatlabTaskMemory }]
+        LogConfiguration:
+          LogDriver: awslogs
+          Options: { awslogs-group: !Ref JobLogs, awslogs-stream-prefix: visualization }
+        Environment:
+          - { Name: TASK_TYPE, Value: visualization }
+          - { Name: S3_BUCKET, Value: !Ref DataBucket }
+          - { Name: SPTNET_ROOT, Value: /opt/sptcloud/workspace }
+          - { Name: MLM_LICENSE_FILE, Value: !Ref MatlabLicense }
+          - { Name: AGREE_TO_MATLAB_RUNTIME_LICENSE, Value: !Ref MatlabRuntimeLicense }
+
+  # --- 3. Elastic computing: Batch starts instances for waiting tasks and ends them afterwards ------
+  InstanceRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonEC2ContainerServiceforEC2Role
+  InstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref InstanceRole] }
+  LaunchTemplate:
+    Type: AWS::EC2::LaunchTemplate
+    Properties:
+      LaunchTemplateData:
+        MetadataOptions: { HttpTokens: required }
+        BlockDeviceMappings:
+          - DeviceName: /dev/xvda
+            # The images, and a dataset of 100,000 videos (about 50 GB)
+            Ebs: { VolumeSize: 200, VolumeType: gp3, Encrypted: true }
+
+  # Batch creates an EC2 Auto Scaling group and an ECS cluster for each environment. The images are
+  # Amazon Machine Images for ECS, with the NVIDIA driver on the GPU instances.
+  CpuEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    DependsOn: InstanceRole
+    Properties:
+      Type: MANAGED
+      State: ENABLED
+      ReplaceComputeEnvironment: false
+      ComputeResources:
+        Type: EC2
+        AllocationStrategy: BEST_FIT_PROGRESSIVE
+        MinvCpus: 0  # no instance and no cost without tasks
+        MaxvCpus: 32
+        InstanceTypes: !Ref CpuInstanceTypes
+        InstanceRole: !GetAtt InstanceProfile.Arn
+        Subnets: !Ref SubnetIds
+        SecurityGroupIds: [!Ref SecurityGroupId]
+        LaunchTemplate:
+          LaunchTemplateId: !Ref LaunchTemplate
+          Version: !GetAtt LaunchTemplate.LatestVersionNumber
+        Ec2Configuration: [{ ImageType: ECS_AL2023 }]
+        Tags: { Name: !Sub "${Project} batch CPU" }
+  GpuEnvironment:
+    Type: AWS::Batch::ComputeEnvironment
+    DependsOn: InstanceRole
+    Properties:
+      Type: MANAGED
+      State: ENABLED
+      ReplaceComputeEnvironment: false
+      ComputeResources:
+        Type: EC2
+        AllocationStrategy: BEST_FIT_PROGRESSIVE
+        MinvCpus: 0
+        MaxvCpus: 40  # five g5.2xlarge, for 5 trainings
+        InstanceTypes: !Ref GpuInstanceTypes
+        InstanceRole: !GetAtt InstanceProfile.Arn
+        Subnets: !Ref SubnetIds
+        SecurityGroupIds: [!Ref SecurityGroupId]
+        LaunchTemplate:
+          LaunchTemplateId: !Ref LaunchTemplate
+          Version: !GetAtt LaunchTemplate.LatestVersionNumber
+        Ec2Configuration: [{ ImageType: ECS_AL2023_NVIDIA }]
+        Tags: { Name: !Sub "${Project} batch GPU" }
+  CpuQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      JobQueueName: !Sub ${Project}-cpu
+      Priority: 1
+      ComputeEnvironmentOrder: [{ Order: 1, ComputeEnvironment: !Ref CpuEnvironment }]
+  GpuQueue:
+    Type: AWS::Batch::JobQueue
+    Properties:
+      JobQueueName: !Sub ${Project}-gpu
+      Priority: 1
+      ComputeEnvironmentOrder: [{ Order: 1, ComputeEnvironment: !Ref GpuEnvironment }]
+
+  # --- Task status: Batch -> EventBridge -> SNS -> Lambda -> DynamoDB -------------------------------
+  EventTopic:
+    Type: AWS::SNS::Topic
+  EventTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics: [!Ref EventTopic]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: [events.amazonaws.com, cloudwatch.amazonaws.com] }
+            Action: sns:Publish
+            Resource: !Ref EventTopic
+            Condition: { StringEquals: { aws:SourceAccount: !Ref AWS::AccountId } }
+  JobEvents:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: Every change of the state of a task in AWS Batch
+      EventPattern:
+        source: [aws.batch]
+        detail-type: [Batch Job State Change]
+        detail: { jobQueue: [!Ref CpuQueue, !Ref GpuQueue] }
+      Targets: [{ Id: topic, Arn: !Ref EventTopic }]
+
+  StatusLogs:
+    Type: AWS::Logs::LogGroup
+    Properties: { LogGroupName: !Sub "/${Project}/status", RetentionInDays: 90 }
+  StatusRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument: *lambda
+      Policies:
+        - PolicyName: status
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt StatusLogs.Arn
+              - Effect: Allow
+                Action: dynamodb:UpdateItem
+                Resource: !Ref TaskTableArn
+              - Effect: Allow
+                Action: ecs:DescribeContainerInstances
+                Resource: "*"  # AWS Batch chooses the names of its clusters
+              - Effect: Allow
+                Action: s3:GetObject  # result.json says why a program failed
+                Resource: !Sub arn:${AWS::Partition}:s3:::${DataBucket}/tasks/*
+  Status:
+    Type: AWS::Lambda::Function
+    Properties:
+      Description: Writes the status of the tasks of SPTCloud to DynamoDB
+      Code: ../orchestration/status
+      Handler: index.handler
+      Runtime: python3.13
+      Timeout: 30
+      Role: !GetAtt StatusRole.Arn
+      LoggingConfig: { LogGroup: !Ref StatusLogs }
+      Environment: { Variables: { TASK_TABLE: !Ref TaskTable } }
+  StatusPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref Status
+      Principal: sns.amazonaws.com
+      SourceArn: !Ref EventTopic
+  StatusSubscription:
+    Type: AWS::SNS::Subscription
+    DependsOn: StatusPermission
+    Properties: { TopicArn: !Ref EventTopic, Protocol: lambda, Endpoint: !GetAtt Status.Arn }
+
+  # Optional: an email for each finished or failed task, and for each alarm
+  EmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: Notify
+    Properties:
+      TopicArn: !Ref EventTopic
+      Protocol: email
+      Endpoint: !Ref NotificationEmail
+      FilterPolicyScope: MessageBody
+      FilterPolicy:
+        $or:
+          - AlarmName: [{ exists: true }]
+          - detail: { status: [SUCCEEDED, FAILED] }
+
+Outputs:
+  TaskQueueUrl: { Value: !Ref TaskQueue }
+  TaskQueueArn: { Value: !GetAtt TaskQueue.Arn }
+  EventTopic: { Value: !Ref EventTopic }
+  CpuQueue: { Value: !Ref CpuQueue }
+  GpuQueue: { Value: !Ref GpuQueue }

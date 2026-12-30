@@ -1,0 +1,166 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SPTCloud - VPC with public subnets for the load balancer and private ones for the rest (Fig. 5)
+
+Parameters:
+  Project: { Type: String }
+  AvailabilityZones: { Type: List<AWS::EC2::AvailabilityZone::Name> }
+  CloudFrontPrefixList: { Type: String }
+
+Resources:
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.20.0.0/16
+      EnableDnsHostnames: true
+      EnableDnsSupport: true
+      Tags: [{ Key: Name, Value: !Ref Project }]
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties: { VpcId: !Ref Vpc, InternetGatewayId: !Ref InternetGateway }
+
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.0.0/24
+      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
+      Tags: [{ Key: Name, Value: !Sub "${Project} public A" }]
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.1.0/24
+      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
+      Tags: [{ Key: Name, Value: !Sub "${Project} public B" }]
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.16.0/20
+      AvailabilityZone: !Select [0, !Ref AvailabilityZones]
+      Tags: [{ Key: Name, Value: !Sub "${Project} private A" }]
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: 10.20.32.0/20
+      AvailabilityZone: !Select [1, !Ref AvailabilityZones]
+      Tags: [{ Key: Name, Value: !Sub "${Project} private B" }]
+
+  PublicRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+  PublicRoutesA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetA, RouteTableId: !Ref PublicRoutes }
+  PublicRoutesB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PublicSubnetB, RouteTableId: !Ref PublicRoutes }
+
+  # One NAT gateway for both zones, to save cost
+  NatAddress:
+    Type: AWS::EC2::EIP
+    DependsOn: InternetGatewayAttachment
+    Properties: { Domain: vpc }
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatAddress.AllocationId
+      SubnetId: !Ref PublicSubnetA
+
+  PrivateRoutes:
+    Type: AWS::EC2::RouteTable
+    Properties: { VpcId: !Ref Vpc }
+  PrivateDefaultRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRoutes
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+  PrivateRoutesA:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetA, RouteTableId: !Ref PrivateRoutes }
+  PrivateRoutesB:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties: { SubnetId: !Ref PrivateSubnetB, RouteTableId: !Ref PrivateRoutes }
+
+  # Data and container layers from S3 take this free path instead of the NAT gateway.
+  S3Endpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      ServiceName: !Sub com.amazonaws.${AWS::Region}.s3
+      VpcEndpointType: Gateway
+      RouteTableIds: [!Ref PrivateRoutes]
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Load balancer, reached only by CloudFront
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: CloudFront
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixList
+  WebSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web instance with the Django backend
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: Load balancer
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+  DatabaseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Database
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: Django backend
+          IpProtocol: tcp
+          FromPort: 3306
+          ToPort: 3306
+          SourceSecurityGroupId: !Ref WebSecurityGroup
+  # No ingress: commands arrive through AWS Systems Manager, never through SSH.
+  ComputeSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Compute instance and AWS Batch instances
+      VpcId: !Ref Vpc
+  LicenseSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: MATLAB Network License Manager
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - Description: MATLAB on the compute plane
+          IpProtocol: tcp
+          FromPort: 27000
+          ToPort: 27001
+          SourceSecurityGroupId: !Ref ComputeSecurityGroup
+
+Outputs:
+  VpcId: { Value: !Ref Vpc }
+  PublicSubnets: { Value: !Sub "${PublicSubnetA},${PublicSubnetB}" }
+  PrivateSubnets: { Value: !Sub "${PrivateSubnetA},${PrivateSubnetB}" }
+  PrivateSubnetA: { Value: !Ref PrivateSubnetA }
+  LoadBalancerSecurityGroup: { Value: !Ref LoadBalancerSecurityGroup }
+  WebSecurityGroup: { Value: !Ref WebSecurityGroup }
+  DatabaseSecurityGroup: { Value: !Ref DatabaseSecurityGroup }
+  ComputeSecurityGroup: { Value: !Ref ComputeSecurityGroup }
+  LicenseSecurityGroup: { Value: !Ref LicenseSecurityGroup }

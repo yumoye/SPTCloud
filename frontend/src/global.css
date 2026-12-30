@@ -1,0 +1,80 @@
+@import 'tailwindcss';
+
+@theme {
+  --font-sans:
+    'Inter Variable', ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+  /* The usual widths times 0.9, because the interface is that much smaller, see "html" below. */
+  --breakpoint-sm: 36rem;
+  --breakpoint-md: 43.2rem;
+  --breakpoint-lg: 57.6rem;
+  --breakpoint-xl: 72rem;
+  --breakpoint-2xl: 86.4rem;
+  --color-primary: #1a4fb4;
+  --color-navy: #0a1a3c;
+  --color-ink: #10203f;
+  --color-muted: #5b6b84;
+  --shadow-card: 0 1px 2px rgb(11 27 63 / 5%), 0 12px 32px -12px rgb(11 27 63 / 14%);
+  --shadow-pop: 0 24px 60px -16px rgb(11 27 63 / 40%), 0 2px 8px rgb(11 27 63 / 10%);
+  --animate-fade: fade 0.18s ease-out;
+  --animate-pop: pop 0.14s ease-out;
+
+  @keyframes fade {
+    from {
+      opacity: 0;
+    }
+  }
+
+  @keyframes pop {
+    from {
+      opacity: 0;
+      transform: translateY(-4px);
+    }
+  }
+}
+
+@layer base {
+  /* The size of the whole interface: every length is in rem. */
+  html {
+    font-size: 90%;
+  }
+
+  body {
+    color: var(--color-ink);
+    background: #f2f5fb;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  h1,
+  h2,
+  h3 {
+    text-wrap: balance;
+  }
+}
+
+@utility surface-navy {
+  color: #fff;
+  background:
+    radial-gradient(55% 110% at 92% 0%, rgb(56 124 255 / 42%), transparent 70%),
+    radial-gradient(45% 80% at 0% 100%, rgb(30 150 210 / 24%), transparent 70%), var(--color-navy);
+}
+
+/* Small images are enlarged without blurring, so that every pixel stays visible. */
+@utility pixels {
+  display: block;
+  width: 100%;
+  aspect-ratio: 1;
+  object-fit: contain;
+  background: #000;
+  border-radius: var(--radius-xl);
+  image-rendering: pixelated;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

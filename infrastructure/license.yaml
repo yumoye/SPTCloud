@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SPTCloud - MATLAB Network License Manager on its own instance
+
+Parameters:
+  Project: { Type: String }
+  ArtifactBucket: { Type: String }
+  LicenseServer:
+    Type: String
+    Description: '"create" for a new license server, "none", or port@host of your own'
+  SubnetId: { Type: AWS::EC2::Subnet::Id }
+  SecurityGroupId: { Type: AWS::EC2::SecurityGroup::Id }
+  ImageId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Conditions:
+  Create: !Equals [!Ref LicenseServer, create]
+  None: !Equals [!Ref LicenseServer, none]
+
+Resources:
+  # The license file is bound to the MAC address (Host ID). This interface keeps it, even when the
+  # instance is replaced.
+  Interface:
+    Type: AWS::EC2::NetworkInterface
+    Condition: Create
+    Properties:
+      Description: MATLAB Network License Manager
+      SubnetId: !Ref SubnetId
+      GroupSet: [!Ref SecurityGroupId]
+
+  # scripts/aws/set_license.sh stores the license file here. It is empty until then.
+  LicenseSecret:
+    Type: AWS::SecretsManager::Secret
+    Condition: Create
+    Properties:
+      Description: License file of the MATLAB Network License Manager
+
+  Role:
+    Type: AWS::IAM::Role
+    Condition: Create
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+      Policies:
+        - PolicyName: license
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref LicenseSecret
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/source.zip
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Condition: Create
+    Properties: { Roles: [!Ref Role] }
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Condition: Create
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: t3.micro
+      IamInstanceProfile: !Ref Profile
+      NetworkInterfaces:
+        - { DeviceIndex: "0", NetworkInterfaceId: !Ref Interface }
+      MetadataOptions: { HttpTokens: required }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          exec > /var/log/sptcloud-setup.log 2>&1
+          set -eux
+          dnf install -y docker
+          systemctl enable --now docker
+          mkdir -p /opt/sptcloud
+          cat > /opt/sptcloud/apply.sh <<'SCRIPT'
+          #!/bin/bash
+          # Fetches the license server program of this repository and starts it with the license.
+          set -eu
+          cd /opt/sptcloud
+          aws s3 cp --only-show-errors s3://${ArtifactBucket}/source.zip source.zip
+          python3 -m zipfile -e source.zip source
+          exec bash source/compute/license-server/start.sh ${LicenseSecret} ${AWS::Region}
+          SCRIPT
+          bash /opt/sptcloud/apply.sh || true  # there is no license before the first set_license.sh
+      Tags: [{ Key: Name, Value: !Sub "${Project} MATLAB license server" }]
+
+Outputs:
+  MatlabLicense:
+    Description: port@host for MATLAB, or empty
+    Value: !If
+      - Create
+      - !Sub "27000@${Interface.PrimaryPrivateIpAddress}"
+      - !If [None, "", !Ref LicenseServer]
+  InstanceId: { Value: !If [Create, !Ref Instance, ""] }
+  LicenseSecret: { Value: !If [Create, !Ref LicenseSecret, ""] }

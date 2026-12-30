@@ -1,0 +1,104 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SPTCloud - compute instance for remote commands through AWS Systems Manager (Fig. 4)
+
+Parameters:
+  Project: { Type: String }
+  ArtifactBucket: { Type: String }
+  DataBucket: { Type: String }
+  ImageId: { Type: AWS::EC2::Image::Id }
+  InstanceType: { Type: String }
+  DiskGiB: { Type: Number }
+  SubnetId: { Type: AWS::EC2::Subnet::Id }
+  SecurityGroupId: { Type: AWS::EC2::SecurityGroup::Id }
+  MatlabRelease: { Type: String }
+  EventTopic: { Type: String }
+
+Resources:
+  Logs:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /${Project}/compute
+      RetentionInDays: 90
+
+  Role:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: ec2.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/AmazonSSMManagedInstanceCore
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/CloudWatchAgentServerPolicy
+      Policies:
+        - PolicyName: storage
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: s3:ListBucket
+                Resource: !Sub arn:${AWS::Partition}:s3:::${DataBucket}
+              - Effect: Allow
+                Action: [s3:GetObject, s3:PutObject, s3:AbortMultipartUpload]
+                Resource:
+                  - !Sub arn:${AWS::Partition}:s3:::${DataBucket}/workspace/*
+                  - !Sub arn:${AWS::Partition}:s3:::${DataBucket}/logs/*
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub arn:${AWS::Partition}:s3:::${ArtifactBucket}/source.zip
+  Profile:
+    Type: AWS::IAM::InstanceProfile
+    Properties: { Roles: [!Ref Role] }
+
+  Instance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref ImageId
+      InstanceType: !Ref InstanceType
+      IamInstanceProfile: !Ref Profile
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds: [!Ref SecurityGroupId]
+      InstanceInitiatedShutdownBehavior: stop
+      MetadataOptions: { HttpTokens: required }
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs: { VolumeSize: !Ref DiskGiB, VolumeType: gp3, Encrypted: true }
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          mkdir -p /opt/sptcloud
+          cat > /opt/sptcloud/apply.sh <<'SCRIPT'
+          #!/bin/bash
+          # Fetches this repository and prepares the instance. Safe to run again.
+          set -eu
+          exec >> /var/log/sptcloud-setup.log 2>&1
+          cd /opt/sptcloud
+          export PATH=$PATH:/usr/local/bin:/snap/bin
+          aws s3 cp --only-show-errors s3://${ArtifactBucket}/source.zip source.zip
+          python3 -m zipfile -e source.zip source
+          exec bash source/compute/instance/setup.sh \
+            ${DataBucket} /opt/sptcloud/source ${MatlabRelease} ${Logs} ${AWS::Region}
+          SCRIPT
+          bash /opt/sptcloud/apply.sh
+      Tags: [{ Key: Name, Value: !Sub "${Project} compute" }]
+
+  # Amazon CloudWatch -> alarm -> Amazon SNS (Supplementary Fig. S6)
+  InstanceAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmDescription: The compute instance of SPTCloud does not pass the status checks of EC2.
+      Namespace: AWS/EC2
+      MetricName: StatusCheckFailed
+      Dimensions: [{ Name: InstanceId, Value: !Ref Instance }]
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 3
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching  # the instance is off most of the time
+      AlarmActions: [!Ref EventTopic]
+
+Outputs:
+  InstanceId: { Value: !Ref Instance }

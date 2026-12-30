@@ -1,0 +1,37 @@
+# The backend of SPTCloud, for the web EC2 instance.
+services:
+  web:
+    # deploy.sh sets this name, and the web instance then gets the image from Amazon ECR.
+    image: ${BACKEND_IMAGE:-sptcloud-backend}
+    build: ./backend
+    env_file: .env
+    environment:
+      DJANGO_STATIC_ROOT: /static
+    volumes:
+      - static:/static
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request as u; u.urlopen('http://localhost:8000/api/health/', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    image: nginx:1.29-alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./deploy/nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - static:/static:ro
+    depends_on:
+      web:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  static:

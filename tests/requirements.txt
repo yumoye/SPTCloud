@@ -1,0 +1,4 @@
+boto3>=1.40,<2
+cfn-lint>=1.40,<2
+moto[batch,dynamodb,ecs,s3]>=5.1,<6
+pytest>=8,<10

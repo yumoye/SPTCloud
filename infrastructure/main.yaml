@@ -1,0 +1,134 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: SPTCloud - web application, control plane and compute plane
+
+Parameters:
+  Project: { Type: String }
+  ArtifactBucket: { Type: String }
+  Registry: { Type: String }
+  TaskRunnerEmails: { Type: String }
+  NotificationEmail: { Type: String }
+  # deploy.sh finds these values at the first deployment and keeps them afterwards.
+  AvailabilityZones: { Type: List<AWS::EC2::AvailabilityZone::Name> }
+  CloudFrontPrefixList: { Type: String }
+  ComputeAmiId: { Type: AWS::EC2::Image::Id }
+  DatabaseEngineVersion: { Type: String }
+  # Compute plane
+  ComputeInstanceType: { Type: String }
+  ComputeDiskGiB: { Type: Number }
+  CpuInstanceTypes: { Type: CommaDelimitedList }
+  GpuInstanceTypes: { Type: CommaDelimitedList }
+  MatlabRelease: { Type: String }
+  MatlabTag: { Type: String }
+  MatlabTaskMemory: { Type: Number }  # MiB
+  MatlabRuntimeLicense: { Type: String }  # "yes": accepted
+  LicenseServer: { Type: String }
+  # Optional domain
+  DomainName: { Type: String }
+  HostedZoneId: { Type: String }
+  CertificateArn: { Type: String }
+
+Resources:
+  Network:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: network.yaml
+      Parameters:
+        Project: !Ref Project
+        AvailabilityZones: !Join [",", !Ref AvailabilityZones]
+        CloudFrontPrefixList: !Ref CloudFrontPrefixList
+
+  Storage:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: storage.yaml
+
+  License:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: license.yaml
+      Parameters:
+        Project: !Ref Project
+        ArtifactBucket: !Ref ArtifactBucket
+        LicenseServer: !Ref LicenseServer
+        SubnetId: !GetAtt Network.Outputs.PrivateSubnetA
+        SecurityGroupId: !GetAtt Network.Outputs.LicenseSecurityGroup
+
+  Orchestration:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: orchestration.yaml
+      Parameters:
+        Project: !Ref Project
+        Registry: !Ref Registry
+        DataBucket: !GetAtt Storage.Outputs.DataBucket
+        TaskTable: !GetAtt Storage.Outputs.TaskTable
+        TaskTableArn: !GetAtt Storage.Outputs.TaskTableArn
+        SubnetIds: !GetAtt Network.Outputs.PrivateSubnets
+        SecurityGroupId: !GetAtt Network.Outputs.ComputeSecurityGroup
+        CpuInstanceTypes: !Join [",", !Ref CpuInstanceTypes]
+        GpuInstanceTypes: !Join [",", !Ref GpuInstanceTypes]
+        MatlabTag: !Ref MatlabTag
+        MatlabTaskMemory: !Ref MatlabTaskMemory
+        MatlabRuntimeLicense: !Ref MatlabRuntimeLicense
+        MatlabLicense: !GetAtt License.Outputs.MatlabLicense
+        NotificationEmail: !Ref NotificationEmail
+
+  Compute:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: compute.yaml
+      Parameters:
+        Project: !Ref Project
+        ArtifactBucket: !Ref ArtifactBucket
+        DataBucket: !GetAtt Storage.Outputs.DataBucket
+        ImageId: !Ref ComputeAmiId
+        InstanceType: !Ref ComputeInstanceType
+        DiskGiB: !Ref ComputeDiskGiB
+        SubnetId: !GetAtt Network.Outputs.PrivateSubnetA
+        SecurityGroupId: !GetAtt Network.Outputs.ComputeSecurityGroup
+        MatlabRelease: !Ref MatlabRelease
+        EventTopic: !GetAtt Orchestration.Outputs.EventTopic
+
+  Web:
+    Type: AWS::CloudFormation::Stack
+    Properties:
+      TemplateURL: web.yaml
+      Parameters:
+        Project: !Ref Project
+        ArtifactBucket: !Ref ArtifactBucket
+        Registry: !Ref Registry
+        VpcId: !GetAtt Network.Outputs.VpcId
+        PublicSubnets: !GetAtt Network.Outputs.PublicSubnets
+        PrivateSubnets: !GetAtt Network.Outputs.PrivateSubnets
+        PrivateSubnetA: !GetAtt Network.Outputs.PrivateSubnetA
+        LoadBalancerSecurityGroup: !GetAtt Network.Outputs.LoadBalancerSecurityGroup
+        WebSecurityGroup: !GetAtt Network.Outputs.WebSecurityGroup
+        DatabaseSecurityGroup: !GetAtt Network.Outputs.DatabaseSecurityGroup
+        DatabaseEngineVersion: !Ref DatabaseEngineVersion
+        DataBucket: !GetAtt Storage.Outputs.DataBucket
+        ComputeInstanceId: !GetAtt Compute.Outputs.InstanceId
+        MatlabLicense: !GetAtt License.Outputs.MatlabLicense
+        TaskQueueUrl: !GetAtt Orchestration.Outputs.TaskQueueUrl
+        TaskQueueArn: !GetAtt Orchestration.Outputs.TaskQueueArn
+        TaskTable: !GetAtt Storage.Outputs.TaskTable
+        TaskTableArn: !GetAtt Storage.Outputs.TaskTableArn
+        TaskRunnerEmails: !Ref TaskRunnerEmails
+        DomainName: !Ref DomainName
+        HostedZoneId: !Ref HostedZoneId
+        CertificateArn: !Ref CertificateArn
+
+Outputs:
+  SiteUrl: { Value: !GetAtt Web.Outputs.SiteUrl }
+  SiteBucket: { Value: !GetAtt Web.Outputs.SiteBucket }
+  DistributionId: { Value: !GetAtt Web.Outputs.DistributionId }
+  UserPoolId: { Value: !GetAtt Web.Outputs.UserPoolId }
+  UserPoolClientId: { Value: !GetAtt Web.Outputs.UserPoolClientId }
+  WebInstanceId: { Value: !GetAtt Web.Outputs.InstanceId }
+  ComputeInstanceId: { Value: !GetAtt Compute.Outputs.InstanceId }
+  LicenseInstanceId: { Value: !GetAtt License.Outputs.InstanceId }
+  LicenseSecret: { Value: !GetAtt License.Outputs.LicenseSecret }
+  DataBucket: { Value: !GetAtt Storage.Outputs.DataBucket }
+  TaskTable: { Value: !GetAtt Storage.Outputs.TaskTable }
+  TaskQueueUrl: { Value: !GetAtt Orchestration.Outputs.TaskQueueUrl }
+  CpuQueue: { Value: !GetAtt Orchestration.Outputs.CpuQueue }
+  GpuQueue: { Value: !GetAtt Orchestration.Outputs.GpuQueue }
